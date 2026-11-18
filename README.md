@@ -97,11 +97,16 @@ Test without Claude: `node tools/simulate.js` (or "Add demo agent" in the web UI
 | SessionStart | Agent appears, idle |
 | UserPromptSubmit, PostToolUse | busy |
 | Notification (permission / question) | waiting |
-| Stop | idle, sub-agents cleared |
+| Stop | idle; running sub-agents keep their purple LED |
 | SubagentStart / SubagentStop | add / remove a purple LED |
+| Any other event with an `agent_id` (a sub-agent's own tool calls) | keeps that sub-agent's LED on; parent state unchanged |
 | SessionEnd | agent removed |
 
 Sessions with no events for `staleMinutes` (default 30) are dropped, so crashed windows don't linger.
+A sub-agent only ends with its own SubagentStop (Claude Code sends the parent's Stop while background
+sub-agents are still running). If that SubagentStop is lost, the LED goes out after 2 minutes without any event
+from that sub-agent. Events for a sub-agent that stopped in the last 30 s are ignored, so a late tool event can't
+bring it back; a SubagentStop for an unknown sub-agent does nothing.
 
 ## HTTP API
 

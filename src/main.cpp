@@ -48,6 +48,12 @@
 #define TOMBSTONES    8
 #define TOMBSTONE_MS  60000      // events for an ended session are ignored this long (except SessionStart)
 #define BUSY_TIMEOUT_MS 600000UL // BUSY with no events for 10 min => IDLE
+// A sub-agent stays registered until its own SubagentStop (a parent's Stop does not end it). Its tool events
+// (agent_id set) refresh it every few seconds, but one tool call (a long build / test run) can take minutes, so
+// an entry is dropped only after 2 min without any event: a lost SubagentStop can't leave purple on forever.
+#define SUB_TIMEOUT_MS 120000UL
+#define SUB_TOMBSTONES 8         // recently stopped sub-agent ids ...
+#define SUB_TOMBSTONE_MS 30000   // ... whose late / reordered events must not re-register them
 #define FRAME_MS      33
 #define RENDER_STACK  6144
 #define OTA_PORT      3232
@@ -118,7 +124,9 @@ struct Session {
   uint64_t lastTs = 0;              // newest client timestamp (ms) of an applied state-changing event
   uint64_t lastStopTs = 0;          // client timestamp of the last event that cleared sub-agents
   char subs[MAX_SUBS][ID_LEN];      // known sub-agent ids ("" = free slot)
+  uint32_t subSeen[MAX_SUBS];       // millis() of the last event of each sub-agent (expiry)
   uint8_t anonSubs = 0;             // sub-agents reported without an id
+  uint32_t anonSeen = 0;            // millis() of the last anonymous SubagentStart
 };
 
 struct Tombstone {
@@ -131,6 +139,8 @@ Session sessions[MAX_SESSIONS];
 uint32_t seqCounter = 0;
 Tombstone tombstones[TOMBSTONES];
 uint8_t tombstoneNext = 0;
+Tombstone subTombstones[SUB_TOMBSTONES];   // stopped sub-agents (agent ids are unique across sessions)
+uint8_t subTombstoneNext = 0;
 
 uint32_t frame[MAX_LEDS];           // last rendered frame (pre-brightness), written by the render task
 volatile bool ledsReconfig = true;  // set by config changes, consumed by the render task
@@ -306,20 +316,38 @@ uint8_t subCount(const Session& s) {
   return n;
 }
 
-Tombstone* findTombstone(const char* id, uint32_t now) {
-  for (auto& t : tombstones)
-    if (t.id[0] && now - t.endedAt < TOMBSTONE_MS && !strcmp(t.id, id)) return &t;
+Tombstone* findTombstoneIn(Tombstone* ring, uint8_t n, uint32_t ttl, const char* id, uint32_t now) {
+  for (uint8_t i = 0; i < n; i++)
+    if (ring[i].id[0] && now - ring[i].endedAt < ttl && !strcmp(ring[i].id, id)) return &ring[i];
   return nullptr;
 }
 
-void addTombstone(const char* id, uint32_t now) {
-  Tombstone* t = findTombstone(id, now);
+void addTombstoneIn(Tombstone* ring, uint8_t n, uint8_t& next, uint32_t ttl, const char* id, uint32_t now) {
+  Tombstone* t = findTombstoneIn(ring, n, ttl, id, now);
   if (!t) {
-    t = &tombstones[tombstoneNext];
-    tombstoneNext = (tombstoneNext + 1) % TOMBSTONES;
+    t = &ring[next];
+    next = (next + 1) % n;
     strlcpy(t->id, id, ID_LEN);
   }
   t->endedAt = now;
+}
+
+Tombstone* findTombstone(const char* id, uint32_t now) {
+  return findTombstoneIn(tombstones, TOMBSTONES, TOMBSTONE_MS, id, now);
+}
+
+void addTombstone(const char* id, uint32_t now) {
+  addTombstoneIn(tombstones, TOMBSTONES, tombstoneNext, TOMBSTONE_MS, id, now);
+}
+
+// Registers (or refreshes) a running sub-agent. Ignored for one that stopped in the last SUB_TOMBSTONE_MS,
+// so a late or reordered event can't bring it back. A full table drops the newcomer (no LED, as before).
+void touchSub(Session* s, const char* agentId, uint32_t now) {
+  if (findTombstoneIn(subTombstones, SUB_TOMBSTONES, SUB_TOMBSTONE_MS, agentId, now)) return;
+  for (uint8_t i = 0; i < MAX_SUBS; i++)
+    if (!strcmp(s->subs[i], agentId)) { s->subSeen[i] = now; return; }
+  for (uint8_t i = 0; i < MAX_SUBS; i++)
+    if (!s->subs[i][0]) { strlcpy(s->subs[i], agentId, ID_LEN); s->subSeen[i] = now; return; }
 }
 
 // Maps a Claude Code hook event (or a plain "state") onto our session table.
@@ -352,11 +380,45 @@ void handleEvent(const char* sid, const char* ev, const char* state, const char*
   Session* s = findSession(sid, true);
   s->lastSeen = now;
 
-  bool subEvent = !strcmp(ev, "SubagentStart") || !strcmp(ev, "SubagentStop");
-  if (!subEvent) {
-    if (ts && ts < s->lastTs) return;     // stale state change
-    if (ts) s->lastTs = ts;
+  bool hasAgent = agentId && *agentId;
+  bool subStart = !strcmp(ev, "SubagentStart");
+  bool subStop = !strcmp(ev, "SubagentStop");
+
+  // A sub-agent ends only with its own SubagentStop (or expiry / SessionStart / SessionEnd), not with the
+  // parent's Stop: Claude Code sends Stop for the main turn while background sub-agents keep running.
+  if (subStop) {
+    if (hasAgent) {
+      for (auto& sub : s->subs)
+        if (!strcmp(sub, agentId)) sub[0] = 0;
+      // also for unknown ids (no-op otherwise): a reordered SubagentStart / tool event must not re-add it
+      addTombstoneIn(subTombstones, SUB_TOMBSTONES, subTombstoneNext, SUB_TOMBSTONE_MS, agentId, now);
+    } else if (s->anonSubs > 0) {
+      s->anonSubs--;
+    }
+    return;
   }
+
+  // Any other event carrying an agent_id (SubagentStart, the sub-agent's own Pre/PostToolUse, ...) means that
+  // sub-agent is running: (re-)register it and refresh its expiry.
+  bool beforeClear = ts && ts < s->lastStopTs;   // older than the last event that cleared sub-agents
+  if (hasAgent && !beforeClear) touchSub(s, agentId, now);
+
+  if (subStart) {
+    if (!hasAgent && !beforeClear && s->anonSubs < 255) {
+      s->anonSubs++;
+      s->anonSeen = now;
+    }
+    return;
+  }
+
+  // A sub-agent's tool / prompt events arrive with the parent's session_id: they say nothing about the parent,
+  // which may already be idle after its Stop (green + purple). Other agent events (permission requests, ...)
+  // still apply to the parent below, since they need the user.
+  if (hasAgent && (!strcmp(ev, "UserPromptSubmit") || !strcmp(ev, "PreToolUse") || !strcmp(ev, "PostToolUse")))
+    return;
+
+  if (ts && ts < s->lastTs) return;     // stale state change
+  if (ts) s->lastTs = ts;
 
   // generic API: {"session_id":"x","state":"busy|idle|waiting"}
   if (*state) {
@@ -378,27 +440,7 @@ void handleEvent(const char* sid, const char* ev, const char* state, const char*
     else if (!strcmp(notifType, "idle_prompt"))
       s->state = ST_IDLE;
   } else if (!strcmp(ev, "Stop") || !strcmp(ev, "StopFailure")) {
-    s->state = ST_IDLE;
-    clearSubs(s, ts);
-  } else if (!strcmp(ev, "SubagentStart")) {
-    if (ts && ts < s->lastStopTs) return;  // started before the Stop that cleared sub-agents
-    if (agentId && *agentId) {
-      bool known = false;
-      for (auto& sub : s->subs)
-        if (!strcmp(sub, agentId)) known = true;
-      if (!known)
-        for (auto& sub : s->subs)
-          if (!sub[0]) { strlcpy(sub, agentId, ID_LEN); break; }
-    } else if (s->anonSubs < 255) {
-      s->anonSubs++;
-    }
-  } else if (!strcmp(ev, "SubagentStop")) {
-    if (agentId && *agentId) {
-      for (auto& sub : s->subs)
-        if (!strcmp(sub, agentId)) sub[0] = 0;
-    } else if (s->anonSubs > 0) {
-      s->anonSubs--;
-    }
+    s->state = ST_IDLE;   // sub-agents keep running (see SubagentStop above)
   }
 }
 
@@ -414,6 +456,9 @@ void purgeStale() {
       s.state = ST_IDLE;
       clearSubs(&s, 0);
     }
+    for (uint8_t i = 0; i < MAX_SUBS; i++)                  // missed SubagentStop: don't stay purple forever
+      if (s.subs[i][0] && now - s.subSeen[i] > SUB_TIMEOUT_MS) s.subs[i][0] = 0;
+    if (s.anonSubs && now - s.anonSeen > SUB_TIMEOUT_MS) s.anonSubs = 0;
   }
 }
 
