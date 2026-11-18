@@ -8,14 +8,19 @@
 //   - Firmware can be updated over Wi-Fi with ArduinoOTA (password protected, see README).
 //
 // Tasks:
-//   - loopTask (Arduino loop): HTTP server, Wi-Fi state machine, OTA, reboot / BOOT button.
+//   - async_tcp (AsyncTCP): runs every HTTP handler. Handlers must never block: no delay(), no blocking
+//     scan, no flash writes (config saves / factory reset are handed to loop()).
+//   - loopTask (Arduino loop): Wi-Fi state machine, captive-portal DNS, OTA, config saves, reboot / BOOT button.
 //   - render task (core 1): owns `pixels`, draws a frame every 33 ms, purges stale sessions.
 //     While an OTA update runs it draws a progress bar instead (see otaActive).
-//   The session table is shared and guarded by `stateMutex`.
+//   The session table is shared and guarded by `stateMutex`; `cfg` writes are guarded by `cfgMutex`.
 
 #include <Arduino.h>
 #include <WiFi.h>
-#include <WebServer.h>
+#include <AsyncTCP.h>
+#include <ESPAsyncWebServer.h>
+#include <lwip/priv/tcpip_priv.h>
+#include <lwip/priv/tcp_priv.h>
 #include <DNSServer.h>
 #include <ESPmDNS.h>
 #include <ArduinoOTA.h>
@@ -38,8 +43,8 @@
 #define WIFI_KICK_MS  10000      // link down this long without GOT_IP => WiFi.reconnect()
 #define WIFI_KICK_GAP 15000      // ... at most once per this interval
 #define WIFI_AP_RETRY_MS 45000   // in setup-AP fallback with saved credentials: retry the STA connection
-#define HTTP_BACKLOG  12         // requested listen backlog; effectively 6, see AppServer
-#define HTTP_PUMP_MS  20         // max time per loop() spent serving back-to-back HTTP connections
+#define MAX_BODY      2048       // larger POST bodies are rejected with 413
+#define HTTP_SYN_BACKLOG 16      // half-open connections the HTTP listener accepts (= lwIP's 16 TCP PCBs)
 #define TOMBSTONES    8
 #define TOMBSTONE_MS  60000      // events for an ended session are ignored this long (except SessionStart)
 #define BUSY_TIMEOUT_MS 600000UL // BUSY with no events for 10 min => IDLE
@@ -72,33 +77,33 @@ struct Config {
 static const neoPixelType ORDERS[] = {NEO_GRB, NEO_RGB, NEO_BRG, NEO_RBG, NEO_GBR, NEO_BGR};
 static const char* ORDER_NAMES[]   = {"GRB", "RGB", "BRG", "RBG", "GBR", "BGR"};
 
-// WebServer tuned for bursts of concurrent hook POSTs.
-// The listen backlog is raised above WiFiServer's default of 4, but the real ceiling is lwIP's accept
-// mailbox (DEFAULT_ACCEPTMBOX_SIZE = 6 in the precompiled framework): at most ~6 completed handshakes can
-// wait for accept(); the next one is reset. That can't be changed from here, so instead we keep the queue
-// short: pump() serves connections back to back while any is pending (hasClient() also pulls one out of
-// the mailbox early), bounded by a small time budget so Wi-Fi, OTA and the rest of loop() still run.
-// The hook retries once on failure, which covers what still overflows.
-class AppServer : public WebServer {
- public:
-  AppServer(int port, uint8_t backlog) : WebServer(port) { _server = WiFiServer(port, backlog); }
+// HTTP: ESPAsyncWebServer on AsyncTCP. Connections are accepted by lwIP's raw TCP API in the tcpip task,
+// so a burst of concurrent hook POSTs never waits in the 6-entry socket accept mailbox the old synchronous
+// WebServer was limited by (the 7th+ connection of a burst got reset).
+// AsyncTCP listens with a hard-coded backlog of 5, and lwIP's backlog counts half-open connections: in a
+// burst every SYN after the 5th was dropped and only got through on the client's retransmit 1-3 s later.
+// raiseHttpBacklog() lifts it on the listening PCB (in the tcpip thread, which owns the PCB lists).
+volatile uint8_t httpBacklog = 0;   // backlog actually set on the port-80 listener (0 = not found)
 
-  // A connection is being served or waiting to be accepted.
-  bool pending() { return _currentStatus != HC_NONE || _server.hasClient(); }
+static err_t raiseBacklogCb(struct tcpip_api_call_data*) {
+  for (struct tcp_pcb_listen* l = tcp_listen_pcbs.listen_pcbs; l; l = l->next)
+    if (l->local_port == 80) {
+      tcp_backlog_set(l, HTTP_SYN_BACKLOG);
+      httpBacklog = l->backlog;
+    }
+  return ERR_OK;
+}
 
-  void pump(uint32_t budgetMs) {
-    uint32_t t0 = millis();
-    do {
-      handleClient();
-      if (!pending()) return;
-    } while (millis() - t0 < budgetMs);
-  }
-};
+void raiseHttpBacklog() {
+  struct tcpip_api_call_data call;
+  tcpip_api_call(raiseBacklogCb, &call);
+}
 
 Config cfg;
+SemaphoreHandle_t cfgMutex;         // guards writes to cfg (HTTP handlers) against the snapshot taken for saving
 Preferences prefs;
 Adafruit_NeoPixel pixels(30, 18, NEO_GRB + NEO_KHZ800);   // owned by the render task only
-AppServer server(80, HTTP_BACKLOG);
+AsyncWebServer server(80);
 DNSServer dns;
 
 // ---------------------------------------------------------------- state
@@ -146,7 +151,11 @@ bool otaStarted = false;            // ArduinoOTA.begin() done (once, on first S
 volatile bool otaActive = false;    // update in progress: render task shows progress instead of agents
 volatile uint8_t otaProgress = 0;   // 0-100
 String apName;
-uint32_t rebootAt = 0;
+volatile uint32_t rebootAt = 0;     // set by handlers, acted on in loop()
+volatile bool resetRequested = false;
+volatile bool saveRequested = false;
+volatile bool scanRequested = false;
+TaskHandle_t asyncTaskHandle = nullptr;   // AsyncTCP's task, captured on the first request (for stack stats)
 
 // ---------------------------------------------------------------- stats
 volatile uint32_t eventsReceived = 0;
@@ -185,24 +194,29 @@ void loadConfig() {
   if (!cfg.otaPass[0]) strlcpy(cfg.otaPass, OTA_DEFAULT_PASS, sizeof(cfg.otaPass));   // never run OTA unprotected
 }
 
+// loop() only (flash writes): saves a snapshot taken under cfgMutex.
 void saveConfig() {
+  Config c;
+  xSemaphoreTake(cfgMutex, portMAX_DELAY);
+  c = cfg;
+  xSemaphoreGive(cfgMutex);
   prefs.begin("cfg", false);
-  prefs.putString("ssid", cfg.ssid);
-  prefs.putString("pass", cfg.pass);
-  prefs.putString("host", cfg.hostname);
-  prefs.putString("otapw", cfg.otaPass);
-  prefs.putUShort("leds", cfg.ledCount);
-  prefs.putUChar("pin", cfg.ledPin);
-  prefs.putUChar("order", cfg.colorOrder);
-  prefs.putUChar("bright", cfg.maxBrightness);
-  prefs.putUChar("subdim", cfg.subDim);
-  prefs.putBool("rev", cfg.reverse);
-  prefs.putBool("pulse", cfg.pulse);
-  prefs.putUShort("stale", cfg.staleMinutes);
-  prefs.putUInt("cBusy", cfg.colBusy);
-  prefs.putUInt("cIdle", cfg.colIdle);
-  prefs.putUInt("cWait", cfg.colWaiting);
-  prefs.putUInt("cSub", cfg.colSub);
+  prefs.putString("ssid", c.ssid);
+  prefs.putString("pass", c.pass);
+  prefs.putString("host", c.hostname);
+  prefs.putString("otapw", c.otaPass);
+  prefs.putUShort("leds", c.ledCount);
+  prefs.putUChar("pin", c.ledPin);
+  prefs.putUChar("order", c.colorOrder);
+  prefs.putUChar("bright", c.maxBrightness);
+  prefs.putUChar("subdim", c.subDim);
+  prefs.putBool("rev", c.reverse);
+  prefs.putBool("pulse", c.pulse);
+  prefs.putUShort("stale", c.staleMinutes);
+  prefs.putUInt("cBusy", c.colBusy);
+  prefs.putUInt("cIdle", c.colIdle);
+  prefs.putUInt("cWait", c.colWaiting);
+  prefs.putUInt("cSub", c.colSub);
   prefs.end();
 }
 
@@ -557,10 +571,8 @@ void startOta() {
     Serial.println("OTA: start");
   });
   ArduinoOTA.onProgress([](unsigned int done, unsigned int total) {
+    // The update blocks loop(); HTTP keeps being served by the AsyncTCP task meanwhile.
     otaProgress = total ? (uint8_t)((uint64_t)done * 100 / total) : 0;
-    // The update blocks loop(); keep serving queued HTTP requests (hooks, status) one at a time
-    // so /api/event still gets an answer. Safe: handleClient() is not running when handle() is.
-    server.handleClient();
   });
   ArduinoOTA.onEnd([]() {
     otaProgress = 100;
@@ -630,29 +642,70 @@ void wifiTick() {
 }
 
 // ---------------------------------------------------------------- web handlers
-// None of these hold stateMutex across server.send().
-void sendJson(const JsonDocument& d, int code = 200) {
+// All of these run in the AsyncTCP task: keep them short, never block, never hold stateMutex across a send.
+typedef AsyncWebServerRequest Req;
+
+void noteAsyncTask() {
+  if (!asyncTaskHandle) asyncTaskHandle = xTaskGetCurrentTaskHandle();
+}
+
+void sendText(Req* r, int code, const char* type, const String& body) {
+  AsyncWebServerResponse* res = r->beginResponse(code, type, body);
+  res->addHeader("Cache-Control", "no-store");
+  r->send(res);
+}
+
+void sendJson(Req* r, const JsonDocument& d, int code = 200) {
   String out;
   serializeJson(d, out);
-  server.sendHeader("Cache-Control", "no-store");
-  server.send(code, "application/json", out);
+  sendText(r, code, "application/json", out);
 }
 
-void sendOk(bool reboot = false) {
-  server.sendHeader("Cache-Control", "no-store");
-  server.send(200, "application/json", reboot ? "{\"ok\":true,\"reboot\":true}" : "{\"ok\":true,\"reboot\":false}");
+void sendOk(Req* r, bool reboot = false) {
+  sendText(r, 200, "application/json", reboot ? "{\"ok\":true,\"reboot\":true}" : "{\"ok\":true,\"reboot\":false}");
 }
 
-void sendErr(const char* msg, int code = 400) {
+void sendErr(Req* r, const char* msg, int code = 400) {
   JsonDocument d;
   d["ok"] = false;
   d["error"] = msg;
-  sendJson(d, code);
+  sendJson(r, d, code);
 }
 
-void handleRoot() {
-  server.sendHeader("Cache-Control", "no-store");
-  server.send_P(200, "text/html", WEB_UI);
+// POST bodies: accumulated into a bounded heap buffer hung off the request (freed with the request).
+struct Body {
+  size_t len;
+  bool tooBig;
+  char data[MAX_BODY + 1];
+};
+
+void onBody(Req* r, uint8_t* data, size_t len, size_t index, size_t total) {
+  Body* b = (Body*)r->_tempObject;
+  if (!b) {
+    b = (Body*)malloc(sizeof(Body));
+    if (!b) return;   // out of memory: handler sees no body => "bad json"
+    b->len = 0;
+    b->tooBig = total > MAX_BODY;
+    r->_tempObject = b;
+  }
+  if (b->tooBig || b->len + len > MAX_BODY) { b->tooBig = true; return; }
+  memcpy(b->data + b->len, data, len);
+  b->len += len;
+  b->data[b->len] = 0;
+}
+
+// Returns the body, or nullptr after replying 413 for an oversized one. Missing body => "".
+const char* bodyOf(Req* r, size_t* len) {
+  Body* b = (Body*)r->_tempObject;
+  if (b && b->tooBig) { sendErr(r, "body too large", 413); return nullptr; }
+  *len = b ? b->len : 0;
+  return b ? b->data : "";
+}
+
+void handleRoot(Req* r) {
+  AsyncWebServerResponse* res = r->beginResponse(200, "text/html", (const uint8_t*)WEB_UI, strlen(WEB_UI));
+  res->addHeader("Cache-Control", "no-store");
+  r->send(res);
 }
 
 void recordHandlerTime(uint32_t t0) {
@@ -662,13 +715,16 @@ void recordHandlerTime(uint32_t t0) {
 }
 
 // Hot path: hooks fire this in bursts. Parse, update under the lock, reply with a constant.
-void handleEventPost() {
+void handleEventPost(Req* r) {
   uint32_t t0 = micros();
+  noteAsyncTask();
   eventsReceived++;
+  size_t len;
+  const char* body = bodyOf(r, &len);
   JsonDocument d;
-  if (deserializeJson(d, server.arg("plain"))) {
+  if (!body || deserializeJson(d, body, len)) {
     eventsBad++;
-    sendErr("bad json");
+    if (body) sendErr(r, "bad json");
     recordHandlerTime(t0);
     return;
   }
@@ -683,11 +739,11 @@ void handleEventPost() {
     handleEvent(d["session_id"] | "default", d["hook_event_name"] | d["event"] | "", d["state"] | "",
                 d["agent_id"] | "", d["notification_type"] | "", ts);
   }
-  sendOk();
+  sendOk(r);
   recordHandlerTime(t0);
 }
 
-void handleStateGet() {
+void handleStateGet(Req* r) {
   struct Row { char id[9]; AgentState state; uint8_t subs; uint32_t age; };
   Row rows[MAX_SESSIONS];
   uint8_t count = 0;
@@ -696,11 +752,11 @@ void handleStateGet() {
     StateLock lock;
     for (auto& s : sessions) {
       if (!s.used) continue;
-      Row& r = rows[count++];
-      strlcpy(r.id, s.id, sizeof(r.id));
-      r.state = s.state;
-      r.subs = subCount(s);
-      r.age = (now - s.lastSeen) / 1000;
+      Row& row = rows[count++];
+      strlcpy(row.id, s.id, sizeof(row.id));
+      row.state = s.state;
+      row.subs = subCount(s);
+      row.age = (now - s.lastSeen) / 1000;
     }
   }
 
@@ -726,11 +782,12 @@ void handleStateGet() {
   // frame[] is written by the render task; a torn read only affects the preview of one frame.
   JsonArray px = d["pixels"].to<JsonArray>();
   for (uint16_t i = 0; i < cfg.ledCount; i++) px.add(colorHex(frame[i]));
-  sendJson(d);
+  sendJson(r, d);
 }
 
 // Lightweight health / diagnostics (no pixel array).
-void handleStatusGet() {
+void handleStatusGet(Req* r) {
+  noteAsyncTask();
   uint16_t nBusy = 0, nIdle = 0, nWaiting = 0, nSubs = 0;
   {
     StateLock lock;
@@ -762,14 +819,16 @@ void handleStatusGet() {
   d["reconnects"] = wifiReconnects;
   d["wifi_got_ip"] = wifiGotIp;
   d["render_stack_free"] = renderTaskHandle ? uxTaskGetStackHighWaterMark(renderTaskHandle) : 0;
+  d["http_stack_free"] = asyncTaskHandle ? uxTaskGetStackHighWaterMark(asyncTaskHandle) : 0;
+  d["http_backlog"] = httpBacklog;
   d["ota_enabled"] = otaStarted;
   d["ota_active"] = otaActive;
   if (otaActive) d["ota_progress"] = otaProgress;
-  if (server.arg("reset") == "1") maxHandlerUs = 0;
-  sendJson(d);
+  if (r->arg("reset") == "1") maxHandlerUs = 0;
+  sendJson(r, d);
 }
 
-void handleConfigGet() {
+void handleConfigGet(Req* r) {
   JsonDocument d;
   d["ssid"] = cfg.ssid;
   d["hasPass"] = cfg.pass[0] != 0;
@@ -788,14 +847,23 @@ void handleConfigGet() {
   d["colWaiting"] = colorHex(cfg.colWaiting);
   d["colSub"] = colorHex(cfg.colSub);
   d["maxLeds"] = MAX_LEDS;
-  sendJson(d);
+  sendJson(r, d);
 }
 
-void handleConfigPost() {
+// Validates everything first, then applies under cfgMutex; the flash write happens in loop().
+void handleConfigPost(Req* r) {
+  size_t len;
+  const char* body = bodyOf(r, &len);
+  if (!body) return;
   JsonDocument d;
-  if (deserializeJson(d, server.arg("plain"))) return sendErr("bad json");
-  bool reboot = false;
+  if (deserializeJson(d, body, len)) return sendErr(r, "bad json");
+  if (d["otaPass"].is<const char*>() && strlen(d["otaPass"].as<const char*>()) >= sizeof(cfg.otaPass))
+    return sendErr(r, "OTA password too long (max 32)");
+  if (d["ledPin"].is<int>() && !validPin(d["ledPin"].as<int>()))
+    return sendErr(r, "invalid GPIO pin (use 0-33, not 6-11)");
 
+  bool reboot = false;
+  xSemaphoreTake(cfgMutex, portMAX_DELAY);
   if (d["ssid"].is<const char*>()) {
     const char* ssid = d["ssid"];
     const char* pass = d["pass"] | "";
@@ -821,15 +889,10 @@ void handleConfigPost() {
   }
   if (d["otaPass"].is<const char*>()) {                   // empty = keep current
     const char* p = d["otaPass"];
-    if (strlen(p) >= sizeof(cfg.otaPass)) return sendErr("OTA password too long (max 32)");
     if (*p && strcmp(p, cfg.otaPass) != 0) { strlcpy(cfg.otaPass, p, sizeof(cfg.otaPass)); reboot = true; }
   }
   if (d["ledCount"].is<int>()) cfg.ledCount = constrain((int)d["ledCount"], 1, MAX_LEDS);
-  if (d["ledPin"].is<int>()) {
-    int p = d["ledPin"];
-    if (!validPin(p)) return sendErr("invalid GPIO pin (use 0-33, not 6-11)");
-    cfg.ledPin = p;
-  }
+  if (d["ledPin"].is<int>()) cfg.ledPin = d["ledPin"].as<int>();
   if (d["colorOrder"].is<const char*>()) {
     const char* o = d["colorOrder"];
     for (uint8_t i = 0; i < sizeof(ORDERS) / sizeof(ORDERS[0]); i++)
@@ -844,16 +907,23 @@ void handleConfigPost() {
   if (d["colIdle"].is<const char*>()) cfg.colIdle = parseColor(d["colIdle"], cfg.colIdle);
   if (d["colWaiting"].is<const char*>()) cfg.colWaiting = parseColor(d["colWaiting"], cfg.colWaiting);
   if (d["colSub"].is<const char*>()) cfg.colSub = parseColor(d["colSub"], cfg.colSub);
+  xSemaphoreGive(cfgMutex);
 
-  saveConfig();
+  saveRequested = true;  // loop() writes it to flash (before any reboot)
   ledsReconfig = true;   // render task re-applies LED settings
   if (reboot) rebootAt = millis() + 1200;
-  sendOk(reboot);
+  sendOk(r, reboot);
 }
 
-void handleScan() {
-  if (otaActive) return sendErr("OTA update in progress", 503);   // a scan would stall the upload
-  int n = WiFi.scanNetworks();
+// Non-blocking scan: the first call starts it and answers 202 (UI polls); a later call returns the result.
+void handleScan(Req* r) {
+  if (otaActive) return sendErr(r, "OTA update in progress", 503);   // a scan would stall the upload
+  int n = WiFi.scanComplete();
+  if (n == WIFI_SCAN_RUNNING) return sendText(r, 202, "application/json", "[]");
+  if (n < 0) {                     // none started (or failed): let loop() start one
+    scanRequested = true;
+    return sendText(r, 202, "application/json", "[]");
+  }
   JsonDocument d;
   JsonArray arr = d.to<JsonArray>();
   for (int i = 0; i < n; i++) {
@@ -863,38 +933,37 @@ void handleScan() {
     o["open"] = WiFi.encryptionType(i) == WIFI_AUTH_OPEN;
   }
   WiFi.scanDelete();
-  sendJson(d);
+  sendJson(r, d);
 }
 
-void handleNotFound() {
+void handleNotFound(Req* r) {
   if (apActive) {  // captive portal: send everything to the setup page
-    server.sendHeader("Location", "http://" + WiFi.softAPIP().toString() + "/", true);
-    server.send(302, "text/plain", "");
+    r->redirect("http://" + WiFi.softAPIP().toString() + "/");
   } else {
-    server.send(404, "text/plain", "not found");
+    r->send(404, "text/plain", "not found");
   }
 }
 
 void setupRoutes() {
   server.on("/", HTTP_GET, handleRoot);
-  server.on("/api/event", HTTP_POST, handleEventPost);
+  server.on("/api/event", HTTP_POST, handleEventPost, nullptr, onBody);
   server.on("/api/state", HTTP_GET, handleStateGet);
   server.on("/api/status", HTTP_GET, handleStatusGet);
   server.on("/api/config", HTTP_GET, handleConfigGet);
-  server.on("/api/config", HTTP_POST, handleConfigPost);
+  server.on("/api/config", HTTP_POST, handleConfigPost, nullptr, onBody);
   server.on("/api/scan", HTTP_GET, handleScan);
-  server.on("/api/clear", HTTP_POST, []() {
+  server.on("/api/clear", HTTP_POST, [](Req* r) {
     {
       StateLock lock;
       for (auto& s : sessions) s.used = false;
     }
-    sendOk();
+    sendOk(r);
   });
-  server.on("/api/reboot", HTTP_POST, []() { rebootAt = millis() + 500; sendOk(true); });
-  server.on("/api/reset", HTTP_POST, []() { sendOk(true); delay(200); factoryReset(); });
+  server.on("/api/reboot", HTTP_POST, [](Req* r) { rebootAt = millis() + 500; sendOk(r, true); });
+  server.on("/api/reset", HTTP_POST, [](Req* r) { resetRequested = true; rebootAt = millis() + 300; sendOk(r, true); });
   server.onNotFound(handleNotFound);
-  server.enableDelay(false);   // loop() paces itself; don't sleep 1 ms per idle handleClient()
   server.begin();
+  raiseHttpBacklog();
 }
 
 // ---------------------------------------------------------------- arduino entry points
@@ -903,6 +972,7 @@ void setup() {
   pinMode(RESET_PIN, INPUT_PULLUP);
   loadConfig();
   stateMutex = xSemaphoreCreateMutex();
+  cfgMutex = xSemaphoreCreateMutex();
 
   uint8_t mac[6];
   WiFi.macAddress(mac);
@@ -931,12 +1001,21 @@ void setup() {
 void loop() {
   static uint32_t resetHeldSince = 0;
 
-  server.pump(HTTP_PUMP_MS);   // drain queued connections (bounded)
+  // HTTP is served by the AsyncTCP task; loop() does the parts handlers must not (flash, scans, restarts).
   ArduinoOTA.handle();   // no-op until started; cheap when idle, blocks for the duration of an upload
   wifiTick();
 
+  if (saveRequested) { saveRequested = false; saveConfig(); }
+  if (scanRequested) {
+    scanRequested = false;
+    if (WiFi.scanComplete() == WIFI_SCAN_FAILED) WiFi.scanNetworks(true);   // async: returns immediately
+  }
+
   uint32_t now = millis();
-  if (rebootAt && (int32_t)(now - rebootAt) >= 0) ESP.restart();
+  if (rebootAt && (int32_t)(now - rebootAt) >= 0) {   // after a short delay so the HTTP reply gets out
+    if (resetRequested) factoryReset();
+    ESP.restart();
+  }
 
   // hold BOOT for 5s => factory reset
   if (digitalRead(RESET_PIN) == LOW) {
@@ -945,5 +1024,5 @@ void loop() {
   } else {
     resetHeldSince = 0;
   }
-  if (!server.pending()) delay(1);   // connections waiting: go straight back to accepting them
+  delay(2);
 }

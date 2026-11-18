@@ -2,8 +2,8 @@
 // Claude Code hook -> ESP32 Agent Traffic Light forwarder.
 // Reads the hook JSON from stdin, trims it to the few fields the light needs and POSTs it.
 // Never fails and never blocks Claude for long: errors are swallowed and the whole run is capped at ~2.5s.
-// A failed POST is retried once after a short random delay (the light accepts only ~6 queued connections,
-// so a burst of hooks can overflow it). If the retry fails too, ordinary events skip the network for 2s so an
+// A failed POST is retried once after a short random delay (covers Wi-Fi blips and bursts beyond the light's
+// ~16 concurrent connections). If the retry fails too, ordinary events skip the network for 2s so an
 // unplugged light doesn't slow every hook down; Stop / SessionStart / SessionEnd are always attempted, since
 // losing one of those leaves the LED in the wrong state.
 //

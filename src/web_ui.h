@@ -119,7 +119,9 @@ async function saveOta(){
 }
 async function scan(){
  toast('Scanning...');
- const l=await (await fetch('/api/scan')).json();
+ let r=await fetch('/api/scan');
+ for(let i=0;r.status===202&&i<20;i++){await new Promise(z=>setTimeout(z,750));r=await fetch('/api/scan')}
+ const l=await r.json();
  const s=$('#scanSel');s.innerHTML='<option value="">Select a network</option>';
  l.sort((a,b)=>b.rssi-a.rssi).forEach(n=>{const o=document.createElement('option');o.value=n.ssid;o.textContent=n.ssid+' ('+n.rssi+' dBm)'+(n.open?'':' \u{1F512}');s.appendChild(o)});
 }

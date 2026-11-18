@@ -57,7 +57,7 @@ pio run -e esp32dev-ota -t upload
 - **Firewall:** espota makes the ESP32 connect *back* to your PC, so allow inbound UDP/TCP on port 3232 (or
   Python / the PlatformIO env) in the Windows firewall, otherwise the upload stalls after "Authenticating...OK".
 - During the update the strip shows a blue progress bar; the device reboots when done. On failure normal display
-  resumes. `/api/event` is still answered during the upload (handled between chunks).
+  resumes. The HTTP API (including `/api/event`) keeps being served during the upload; `/api/scan` answers 503.
 
 ## First-time setup (no hard-coded Wi-Fi)
 
@@ -81,10 +81,12 @@ The hook script `hooks/agent-light.js` forwards Claude Code hook events to the l
    to every hook and can fail intermittently. Give the device a DHCP reservation so the IP stays fixed.
 3. Restart Claude Code sessions. Each session/VS Code window becomes one LED.
 
-The light can queue only about 6 pending connections (lwIP's accept mailbox in the precompiled ESP32 core, whatever
-listen backlog is requested), so the firmware serves queued connections back to back, and the hook retries a failed
-POST once after 100-250 ms (900 ms timeout per attempt, under 2.5 s in total). If the retry fails too, other events
-skip the network for 2 s; Stop, SessionStart and SessionEnd are always sent. The hook always exits 0, silently.
+The web server is asynchronous (ESPAsyncWebServer on AsyncTCP), so a burst of concurrent hooks is accepted at
+once: 15 simultaneous POSTs are all answered in about 0.2 s. The ceiling is lwIP's 16 TCP connections in the
+precompiled ESP32 core; beyond that a connection waits for a TCP retransmit (~1 s) rather than failing. The hook
+still retries a failed POST once after 100-250 ms (900 ms timeout per attempt, under 2.5 s in total), e.g. across
+a Wi-Fi blip. If the retry fails too, other events skip the network for 2 s; Stop, SessionStart and SessionEnd
+are always sent. The hook always exits 0, silently.
 
 Test without Claude: `node tools/simulate.js` (or "Add demo agent" in the web UI).
 
@@ -112,10 +114,16 @@ drops back to idle.
 
 `GET /api/status` is a light health check (no pixel array): Wi-Fi mode, session counts per state, overall
 state, uptime, events received / bad, last and max `/api/event` handler time in µs, RSSI, free / min free heap,
-Wi-Fi disconnects and forced reconnects, and OTA state (`ota_enabled`, `ota_active`, `ota_progress` while active).
+Wi-Fi disconnects and forced reconnects, free stack of the render and HTTP (`async_tcp`) tasks
+(`render_stack_free`, `http_stack_free`, bytes; the latter is 0 until the first request), the HTTP listen backlog
+(`http_backlog`), and OTA state (`ota_enabled`, `ota_active`, `ota_progress` while active).
 `GET /api/status?reset=1` resets the max handler time.
 
-Also: `GET /api/state`, `GET|POST /api/config`, `GET /api/scan`, `POST /api/clear`, `POST /api/reboot`, `POST /api/reset`.
+POST bodies are limited to 2 KB (413 otherwise) and must be JSON sent as `application/json` or `text/plain`
+(`curl -H "Content-Type: application/json" -d '{...}'`).
+
+Also: `GET /api/state`, `GET|POST /api/config`, `GET /api/scan` (non-blocking: answers 202 `[]` while a scan
+runs, poll again for the list), `POST /api/clear`, `POST /api/reboot`, `POST /api/reset`.
 
 No authentication on the HTTP API (OTA uploads do need the OTA password) — keep it on your trusted LAN.
 
