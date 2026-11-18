@@ -41,6 +41,24 @@ pio run -t upload
 pio device monitor
 ```
 
+## OTA updates
+
+After the first flash over USB, later firmware can be uploaded over Wi-Fi (ArduinoOTA, port 3232):
+
+```
+pio run -e esp32dev-ota -t upload
+```
+
+- **Password:** OTA is password protected. The default is `agentlight` - change it in the web UI
+  (Device > OTA update password; the device reboots) and set the same value in `--auth=` under
+  `[env:esp32dev-ota]` in `platformio.ini`. Factory reset restores the default.
+- **mDNS on Windows:** if `agentlight.local` doesn't resolve, pass the IP instead:
+  `pio run -e esp32dev-ota -t upload --upload-port 192.168.x.x`.
+- **Firewall:** espota makes the ESP32 connect *back* to your PC, so allow inbound UDP/TCP on port 3232 (or
+  Python / the PlatformIO env) in the Windows firewall, otherwise the upload stalls after "Authenticating...OK".
+- During the update the strip shows a blue progress bar; the device reboots when done. On failure normal display
+  resumes. `/api/event` is still answered during the upload (handled between chunks).
+
 ## First-time setup (no hard-coded Wi-Fi)
 
 1. Power the board. With no saved Wi-Fi it opens an access point called `AgentLight-XXXX`.
@@ -89,11 +107,12 @@ drops back to idle.
 
 `GET /api/status` is a light health check (no pixel array): Wi-Fi mode, session counts per state, overall
 state, uptime, events received / bad, last and max `/api/event` handler time in µs, RSSI, free / min free heap,
-Wi-Fi disconnects and forced reconnects. `GET /api/status?reset=1` resets the max handler time.
+Wi-Fi disconnects and forced reconnects, and OTA state (`ota_enabled`, `ota_active`, `ota_progress` while active).
+`GET /api/status?reset=1` resets the max handler time.
 
 Also: `GET /api/state`, `GET|POST /api/config`, `GET /api/scan`, `POST /api/clear`, `POST /api/reboot`, `POST /api/reset`.
 
-No authentication — keep it on your trusted LAN.
+No authentication on the HTTP API (OTA uploads do need the OTA password) — keep it on your trusted LAN.
 
 ## Layout
 

@@ -5,10 +5,12 @@
 //   - Each running sub-agent = an extra, dimmer purple LED right after its parent; everything shifts along.
 //   - Wi-Fi + all settings are configured from a web page (captive portal on first boot).
 //   - Claude Code hooks POST events to /api/event (see hooks/agent-light.js).
+//   - Firmware can be updated over Wi-Fi with ArduinoOTA (password protected, see README).
 //
 // Tasks:
-//   - loopTask (Arduino loop): HTTP server, Wi-Fi state machine, reboot / BOOT button.
+//   - loopTask (Arduino loop): HTTP server, Wi-Fi state machine, OTA, reboot / BOOT button.
 //   - render task (core 1): owns `pixels`, draws a frame every 33 ms, purges stale sessions.
+//     While an OTA update runs it draws a progress bar instead (see otaActive).
 //   The session table is shared and guarded by `stateMutex`.
 
 #include <Arduino.h>
@@ -16,6 +18,7 @@
 #include <WebServer.h>
 #include <DNSServer.h>
 #include <ESPmDNS.h>
+#include <ArduinoOTA.h>
 #include <Preferences.h>
 #include <ArduinoJson.h>
 #include <Adafruit_NeoPixel.h>
@@ -40,12 +43,16 @@
 #define BUSY_TIMEOUT_MS 600000UL // BUSY with no events for 10 min => IDLE
 #define FRAME_MS      33
 #define RENDER_STACK  6144
+#define OTA_PORT      3232
+#define OTA_DEFAULT_PASS "agentlight"   // must match --auth in platformio.ini [env:esp32dev-ota]
+#define OTA_COLOR     0x0030FF
 
 // ---------------------------------------------------------------- config
 struct Config {
   char ssid[33]     = "";
   char pass[65]     = "";
   char hostname[32] = "agentlight";
+  char otaPass[33]  = OTA_DEFAULT_PASS;
   uint16_t ledCount = 30;
   uint8_t ledPin    = 18;
   uint8_t colorOrder = 0;          // index into ORDERS
@@ -117,6 +124,9 @@ uint32_t wifiStartedAt = 0;
 uint32_t lastKickAt = 0;
 bool apActive = false;
 bool mdnsStarted = false;
+bool otaStarted = false;            // ArduinoOTA.begin() done (once, on first STA connect)
+volatile bool otaActive = false;    // update in progress: render task shows progress instead of agents
+volatile uint8_t otaProgress = 0;   // 0-100
 String apName;
 uint32_t rebootAt = 0;
 
@@ -138,7 +148,8 @@ void loadConfig() {
   strlcpy(cfg.ssid, prefs.getString("ssid", "").c_str(), sizeof(cfg.ssid));
   strlcpy(cfg.pass, prefs.getString("pass", "").c_str(), sizeof(cfg.pass));
   strlcpy(cfg.hostname, prefs.getString("host", cfg.hostname).c_str(), sizeof(cfg.hostname));
-  cfg.ledCount      = prefs.getUShort("leds", cfg.ledCount);
+  strlcpy(cfg.otaPass, prefs.getString("otapw", cfg.otaPass).c_str(), sizeof(cfg.otaPass));
+  cfg.ledCount     = prefs.getUShort("leds", cfg.ledCount);
   cfg.ledPin        = prefs.getUChar("pin", cfg.ledPin);
   cfg.colorOrder    = prefs.getUChar("order", cfg.colorOrder);
   cfg.maxBrightness = prefs.getUChar("bright", cfg.maxBrightness);
@@ -153,6 +164,7 @@ void loadConfig() {
   prefs.end();
   if (cfg.ledCount < 1 || cfg.ledCount > MAX_LEDS) cfg.ledCount = 30;
   if (cfg.colorOrder >= sizeof(ORDERS) / sizeof(ORDERS[0])) cfg.colorOrder = 0;
+  if (!cfg.otaPass[0]) strlcpy(cfg.otaPass, OTA_DEFAULT_PASS, sizeof(cfg.otaPass));   // never run OTA unprotected
 }
 
 void saveConfig() {
@@ -160,6 +172,7 @@ void saveConfig() {
   prefs.putString("ssid", cfg.ssid);
   prefs.putString("pass", cfg.pass);
   prefs.putString("host", cfg.hostname);
+  prefs.putString("otapw", cfg.otaPass);
   prefs.putUShort("leds", cfg.ledCount);
   prefs.putUChar("pin", cfg.ledPin);
   prefs.putUChar("order", cfg.colorOrder);
@@ -449,6 +462,23 @@ void renderFrame() {
   pixels.show();
 }
 
+// OTA progress: blue fill proportional to progress, leading LED blinks. No stateMutex needed.
+void renderOtaFrame() {
+  uint16_t ledCount = cfg.ledCount;
+  if (ledCount < 1 || ledCount > MAX_LEDS) ledCount = 1;
+  uint8_t pct = otaProgress;
+  if (pct > 100) pct = 100;
+  uint16_t lit = (uint32_t)ledCount * pct / 100;
+  bool blink = (millis() / 250) % 2;
+  for (uint16_t i = 0; i < ledCount; i++)
+    frame[i] = i < lit ? OTA_COLOR : (i == lit && blink) ? scaleColor(OTA_COLOR, 30) : 0;
+
+  pixels.clear();
+  bool rev = cfg.reverse;
+  for (uint16_t i = 0; i < ledCount; i++) pixels.setPixelColor(rev ? ledCount - 1 - i : i, frame[i]);
+  pixels.show();
+}
+
 void renderTask(void*) {
   pixels.begin();
   TickType_t wake = xTaskGetTickCount();
@@ -461,7 +491,8 @@ void renderTask(void*) {
       StateLock lock;
       purgeStale();
     }
-    renderFrame();
+    if (otaActive) renderOtaFrame();
+    else renderFrame();
     vTaskDelayUntil(&wake, pdMS_TO_TICKS(FRAME_MS));
   }
 }
@@ -493,6 +524,38 @@ void startAP(bool keepTrying) {
   Serial.printf("Setup AP '%s' at %s\n", apName.c_str(), WiFi.softAPIP().toString().c_str());
 }
 
+// ---------------------------------------------------------------- OTA
+// ArduinoOTA runs the whole upload synchronously inside ArduinoOTA.handle() (loop task). The callbacks
+// below run there too. They only set flags; the render task owns the pixels and draws the progress.
+void startOta() {
+  if (otaStarted) return;   // the UDP listener survives Wi-Fi reconnects; begin() exactly once
+  ArduinoOTA.setPort(OTA_PORT);
+  ArduinoOTA.setHostname(cfg.hostname);
+  ArduinoOTA.setPassword(cfg.otaPass);   // only takes effect before begin(): a change needs a reboot
+  ArduinoOTA.setMdnsEnabled(false);      // we own MDNS (restarted on reconnect); see onConnected()
+  ArduinoOTA.onStart([]() {
+    otaProgress = 0;
+    otaActive = true;
+    Serial.println("OTA: start");
+  });
+  ArduinoOTA.onProgress([](unsigned int done, unsigned int total) {
+    otaProgress = total ? (uint8_t)((uint64_t)done * 100 / total) : 0;
+    // The update blocks loop(); keep serving queued HTTP requests (hooks, status) one at a time
+    // so /api/event still gets an answer. Safe: handleClient() is not running when handle() is.
+    server.handleClient();
+  });
+  ArduinoOTA.onEnd([]() {
+    otaProgress = 100;
+    Serial.println("OTA: done, rebooting");   // ArduinoOTA restarts the chip after this returns
+  });
+  ArduinoOTA.onError([](ota_error_t e) {
+    otaActive = false;                        // back to normal rendering
+    Serial.printf("OTA: error %u\n", (unsigned)e);
+  });
+  ArduinoOTA.begin();
+  otaStarted = true;
+}
+
 void onConnected() {
   wifiMode = W_STA;
   if (apActive) {
@@ -504,7 +567,11 @@ void onConnected() {
   WiFi.setSleep(false);   // modem sleep delays/drops incoming packets during bursts
   if (mdnsStarted) MDNS.end();
   mdnsStarted = MDNS.begin(cfg.hostname);
-  if (mdnsStarted) MDNS.addService("http", "tcp", 80);
+  if (mdnsStarted) {
+    MDNS.addService("http", "tcp", 80);
+    MDNS.enableArduino(OTA_PORT, true);   // advertise the OTA endpoint (password required)
+  }
+  startOta();
   Serial.printf("Connected: %s  http://%s.local/\n", WiFi.localIP().toString().c_str(), cfg.hostname);
 }
 
@@ -666,6 +733,9 @@ void handleStatusGet() {
   d["reconnects"] = wifiReconnects;
   d["wifi_got_ip"] = wifiGotIp;
   d["render_stack_free"] = renderTaskHandle ? uxTaskGetStackHighWaterMark(renderTaskHandle) : 0;
+  d["ota_enabled"] = otaStarted;
+  d["ota_active"] = otaActive;
+  if (otaActive) d["ota_progress"] = otaProgress;
   if (server.arg("reset") == "1") maxHandlerUs = 0;
   sendJson(d);
 }
@@ -675,6 +745,7 @@ void handleConfigGet() {
   d["ssid"] = cfg.ssid;
   d["hasPass"] = cfg.pass[0] != 0;
   d["hostname"] = cfg.hostname;
+  d["otaPassDefault"] = strcmp(cfg.otaPass, OTA_DEFAULT_PASS) == 0;   // never echo the password itself
   d["ledCount"] = cfg.ledCount;
   d["ledPin"] = cfg.ledPin;
   d["colorOrder"] = ORDER_NAMES[cfg.colorOrder];
@@ -719,6 +790,11 @@ void handleConfigPost() {
     h[j] = 0;
     if (j && strcmp(h, cfg.hostname) != 0) { strlcpy(cfg.hostname, h, sizeof(cfg.hostname)); reboot = true; }
   }
+  if (d["otaPass"].is<const char*>()) {                   // empty = keep current
+    const char* p = d["otaPass"];
+    if (strlen(p) >= sizeof(cfg.otaPass)) return sendErr("OTA password too long (max 32)");
+    if (*p && strcmp(p, cfg.otaPass) != 0) { strlcpy(cfg.otaPass, p, sizeof(cfg.otaPass)); reboot = true; }
+  }
   if (d["ledCount"].is<int>()) cfg.ledCount = constrain((int)d["ledCount"], 1, MAX_LEDS);
   if (d["ledPin"].is<int>()) {
     int p = d["ledPin"];
@@ -747,6 +823,7 @@ void handleConfigPost() {
 }
 
 void handleScan() {
+  if (otaActive) return sendErr("OTA update in progress", 503);   // a scan would stall the upload
   int n = WiFi.scanNetworks();
   JsonDocument d;
   JsonArray arr = d.to<JsonArray>();
@@ -826,6 +903,7 @@ void loop() {
   static uint32_t resetHeldSince = 0;
 
   for (int i = 0; i < 4; i++) server.handleClient();   // drain queued connections
+  ArduinoOTA.handle();   // no-op until started; cheap when idle, blocks for the duration of an upload
   wifiTick();
 
   uint32_t now = millis();
