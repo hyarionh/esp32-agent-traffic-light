@@ -1,0 +1,12 @@
+{
+  "hooks": {
+    "SessionStart":     [{ "hooks": [{ "type": "command", "command": "node \"C:/work/esp32-agent-traffic-light/hooks/agent-light.js\"" }] }],
+    "SessionEnd":       [{ "hooks": [{ "type": "command", "command": "node \"C:/work/esp32-agent-traffic-light/hooks/agent-light.js\"" }] }],
+    "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "node \"C:/work/esp32-agent-traffic-light/hooks/agent-light.js\"" }] }],
+    "PostToolUse":      [{ "hooks": [{ "type": "command", "command": "node \"C:/work/esp32-agent-traffic-light/hooks/agent-light.js\"" }] }],
+    "Notification":     [{ "hooks": [{ "type": "command", "command": "node \"C:/work/esp32-agent-traffic-light/hooks/agent-light.js\"" }] }],
+    "Stop":             [{ "hooks": [{ "type": "command", "command": "node \"C:/work/esp32-agent-traffic-light/hooks/agent-light.js\"" }] }],
+    "SubagentStart":    [{ "hooks": [{ "type": "command", "command": "node \"C:/work/esp32-agent-traffic-light/hooks/agent-light.js\"" }] }],
+    "SubagentStop":     [{ "hooks": [{ "type": "command", "command": "node \"C:/work/esp32-agent-traffic-light/hooks/agent-light.js\"" }] }]
+  }
+}
