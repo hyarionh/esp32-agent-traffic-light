@@ -81,6 +81,11 @@ The hook script `hooks/agent-light.js` forwards Claude Code hook events to the l
    to every hook and can fail intermittently. Give the device a DHCP reservation so the IP stays fixed.
 3. Restart Claude Code sessions. Each session/VS Code window becomes one LED.
 
+The light can queue only about 6 pending connections (lwIP's accept mailbox in the precompiled ESP32 core, whatever
+listen backlog is requested), so the firmware serves queued connections back to back, and the hook retries a failed
+POST once after 100-250 ms (900 ms timeout per attempt, under 2.5 s in total). If the retry fails too, other events
+skip the network for 2 s; Stop, SessionStart and SessionEnd are always sent. The hook always exits 0, silently.
+
 Test without Claude: `node tools/simulate.js` (or "Add demo agent" in the web UI).
 
 ### Event mapping

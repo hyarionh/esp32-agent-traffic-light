@@ -37,7 +37,9 @@
 #define WIFI_TRY_MS   20000      // no connection for this long => bring up the setup AP (AP_STA)
 #define WIFI_KICK_MS  10000      // link down this long without GOT_IP => WiFi.reconnect()
 #define WIFI_KICK_GAP 15000      // ... at most once per this interval
-#define HTTP_BACKLOG  12         // TCP listen backlog (WiFiServer default is 4)
+#define WIFI_AP_RETRY_MS 45000   // in setup-AP fallback with saved credentials: retry the STA connection
+#define HTTP_BACKLOG  12         // requested listen backlog; effectively 6, see AppServer
+#define HTTP_PUMP_MS  20         // max time per loop() spent serving back-to-back HTTP connections
 #define TOMBSTONES    8
 #define TOMBSTONE_MS  60000      // events for an ended session are ignored this long (except SessionStart)
 #define BUSY_TIMEOUT_MS 600000UL // BUSY with no events for 10 min => IDLE
@@ -70,11 +72,27 @@ struct Config {
 static const neoPixelType ORDERS[] = {NEO_GRB, NEO_RGB, NEO_BRG, NEO_RBG, NEO_GBR, NEO_BGR};
 static const char* ORDER_NAMES[]   = {"GRB", "RGB", "BRG", "RBG", "GBR", "BGR"};
 
-// WebServer with a deeper TCP listen backlog, so bursts of concurrent hook POSTs queue
-// instead of having their SYNs dropped (Windows then retransmits only after 1s / 2s).
+// WebServer tuned for bursts of concurrent hook POSTs.
+// The listen backlog is raised above WiFiServer's default of 4, but the real ceiling is lwIP's accept
+// mailbox (DEFAULT_ACCEPTMBOX_SIZE = 6 in the precompiled framework): at most ~6 completed handshakes can
+// wait for accept(); the next one is reset. That can't be changed from here, so instead we keep the queue
+// short: pump() serves connections back to back while any is pending (hasClient() also pulls one out of
+// the mailbox early), bounded by a small time budget so Wi-Fi, OTA and the rest of loop() still run.
+// The hook retries once on failure, which covers what still overflows.
 class AppServer : public WebServer {
  public:
   AppServer(int port, uint8_t backlog) : WebServer(port) { _server = WiFiServer(port, backlog); }
+
+  // A connection is being served or waiting to be accepted.
+  bool pending() { return _currentStatus != HC_NONE || _server.hasClient(); }
+
+  void pump(uint32_t budgetMs) {
+    uint32_t t0 = millis();
+    do {
+      handleClient();
+      if (!pending()) return;
+    } while (millis() - t0 < budgetMs);
+  }
 };
 
 Config cfg;
@@ -588,14 +606,25 @@ void wifiTick() {
         wifiReconnects++;
         WiFi.reconnect();
       }
-      if (now - wifiStartedAt > WIFI_TRY_MS) startAP(true);
+      if (now - wifiStartedAt > WIFI_TRY_MS) {
+        startAP(true);
+        lastKickAt = now;   // first setup-mode retry comes WIFI_AP_RETRY_MS from now
+      }
       break;
     case W_STA:
       if (!up) { wifiMode = W_CONNECTING; wifiStartedAt = now; }
       break;
     case W_AP:
       dns.processNextRequest();
-      if (up && cfg.ssid[0]) onConnected();
+      if (up && cfg.ssid[0]) { onConnected(); break; }
+      // Saved network but stuck in setup mode (e.g. the router was down for a while and auto-reconnect
+      // stalled): retry the STA connection now and then. Skipped while a device is on the setup AP, since
+      // a connect attempt can make the radio leave the AP channel. GOT_IP => onConnected() above.
+      if (cfg.ssid[0] && now - lastKickAt >= WIFI_AP_RETRY_MS && WiFi.softAPgetStationNum() == 0) {
+        lastKickAt = now;
+        wifiReconnects++;
+        WiFi.reconnect();
+      }
       break;
   }
 }
@@ -902,7 +931,7 @@ void setup() {
 void loop() {
   static uint32_t resetHeldSince = 0;
 
-  for (int i = 0; i < 4; i++) server.handleClient();   // drain queued connections
+  server.pump(HTTP_PUMP_MS);   // drain queued connections (bounded)
   ArduinoOTA.handle();   // no-op until started; cheap when idle, blocks for the duration of an upload
   wifiTick();
 
@@ -916,5 +945,5 @@ void loop() {
   } else {
     resetHeldSince = 0;
   }
-  delay(1);
+  if (!server.pending()) delay(1);   // connections waiting: go straight back to accepting them
 }
