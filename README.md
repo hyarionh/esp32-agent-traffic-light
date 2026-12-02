@@ -10,7 +10,7 @@ agent 3 needs permission:      [red][purple][purple][green][amber blink]
 
 | LED | Meaning |
 |---|---|
-| Red (breathing) | Primary agent busy |
+| Red (breathing by default) | Primary agent busy |
 | Green | Primary agent idle |
 | Amber (blinking) | Agent is waiting for you (permission prompt / question) |
 | Dim purple | A sub-agent running for the agent to its left |
@@ -19,7 +19,10 @@ agent 3 needs permission:      [red][purple][purple][green][amber blink]
 | Amber slow blink on LED 0 | Connecting to Wi-Fi |
 | Very dim white on LED 0 | Online, no agents reporting |
 
-All colours, brightness, LED count etc. are configurable in the web UI.
+All colours, brightness, LED count etc. are configurable in the web UI. Each state (busy, idle, waiting,
+sub-agent) has its own **breathes** checkbox; by default only busy is ticked. Ticking it makes that LED fade
+smoothly instead of staying solid. For waiting, which blinks by default, ticking it replaces the blink with a
+faster, deeper breathe. Settings saved by older firmware keep working: the old single breathe flag becomes busy's.
 
 ## Hardware
 
@@ -72,14 +75,78 @@ If saved Wi-Fi can't be reached for 20s the setup AP comes back automatically.
 
 ## Connect Claude Code
 
-The hook script `hooks/agent-light.js` forwards Claude Code hook events to the light (needs Node 18+).
+The hook script `hooks/agent-light.js` forwards Claude Code hook events to the light. It needs Node 18+
+(uses the built-in `fetch`) and works the same on Windows, macOS and Linux.
 
-1. Open `hooks/settings.example.json`, fix the path if you cloned elsewhere, and merge its `hooks` block into
-   `~/.claude/settings.json` (applies to every VS Code window) or a project's `.claude/settings.json`.
-2. Point the hook at the light's IP address: create `~/.agent-light.json` containing `{"host": "192.168.x.x"}`
-   (or set `AGENT_LIGHT_HOST=192.168.x.x`). This is recommended over `agentlight.local`: mDNS lookups add latency
-   to every hook and can fail intermittently. Give the device a DHCP reservation so the IP stays fixed.
-3. Restart Claude Code sessions. Each session/VS Code window becomes one LED.
+### 1. Install Node 18+
+
+- **Windows:** `winget install OpenJS.NodeJS.LTS` (or the installer from https://nodejs.org)
+- **macOS:** `brew install node`
+- **Linux:** your package manager (e.g. `sudo apt install nodejs`, if it is 18+) or [nvm](https://github.com/nvm-sh/nvm)
+
+Check with `node --version`.
+
+### 2. Clone and run the installer
+
+```
+git clone <this repo's URL> esp32-agent-traffic-light
+cd esp32-agent-traffic-light
+node tools/install-hooks.js 192.168.x.x
+```
+
+Same command on every OS. The argument is the light's IP (or hostname). It is optional; without it the hook
+uses an existing config, else `agentlight.local`. Use the IP: mDNS lookups add latency to every hook and can
+fail intermittently, so give the device a DHCP reservation. The installer:
+
+- copies `hooks/agent-light.js` to `~/.claude/agent-light/agent-light.js`
+  (`C:\Users\<you>\.claude\...` on Windows, `/Users/<you>/...` on macOS, `/home/<you>/...` on Linux), so the
+  clone can be moved or deleted afterwards;
+- merges the 8 hook entries (SessionStart, SessionEnd, UserPromptSubmit, PostToolUse, Notification, Stop,
+  SubagentStart, SubagentStop) into the user settings file `~/.claude/settings.json`, leaving all other
+  settings and hooks alone. An existing file is saved as `settings.json.bak` first, and the installer refuses
+  to touch a settings file that isn't valid JSON;
+- if a host was given, writes `{"host": "..."}` to `~/.agent-light.json`.
+
+Re-running is safe: earlier agent-light entries are replaced, not duplicated. Re-run it after `git pull` to
+update the installed copy of the script. Then restart Claude Code sessions / reload the VS Code window; each
+session becomes one LED.
+
+The host can also be set per shell with `AGENT_LIGHT_HOST=192.168.x.x`, which overrides `~/.agent-light.json`.
+
+### 3. Verify
+
+```
+node tools/simulate.js 192.168.x.x
+```
+
+plays a scripted 3-agent scenario (or use "Add demo agent" in the web UI). The host defaults to
+`$AGENT_LIGHT_HOST`, then `agentlight.local`. To check the real hook path, start a Claude Code session: its LED
+should appear green.
+
+### Uninstall
+
+```
+node tools/install-hooks.js --uninstall
+```
+
+removes the hook entries from `~/.claude/settings.json` (again backing it up as `.bak`). It leaves
+`~/.claude/agent-light/` and `~/.agent-light.json` in place; delete them by hand if you want them gone.
+
+### Manual install (fallback)
+
+Merge the `hooks` block of `hooks/settings.example.json` into the user settings file
+(`%USERPROFILE%\.claude\settings.json` on Windows, `~/.claude/settings.json` on macOS / Linux) or a project's
+`.claude/settings.json`, and create `~/.agent-light.json` with `{"host": "192.168.x.x"}`. The example's
+script path is the author's checkout, so edit every occurrence for your machine, using an absolute path with
+forward slashes and no `~`:
+
+| OS | Command |
+|---|---|
+| Windows | `node "C:/Users/<you>/.claude/agent-light/agent-light.js"` (or the file inside your clone) |
+| macOS | `node "/Users/<you>/.claude/agent-light/agent-light.js"` |
+| Linux | `node "/home/<you>/.claude/agent-light/agent-light.js"` |
+
+Copy `hooks/agent-light.js` to that location yourself, or point at the file inside your clone.
 
 The web server is asynchronous (ESPAsyncWebServer on AsyncTCP), so a burst of concurrent hooks is accepted at
 once: 15 simultaneous POSTs are all answered in about 0.2 s. The ceiling is lwIP's 16 TCP connections in the
@@ -87,8 +154,6 @@ precompiled ESP32 core; beyond that a connection waits for a TCP retransmit (~1 
 still retries a failed POST once after 100-250 ms (900 ms timeout per attempt, under 2.5 s in total), e.g. across
 a Wi-Fi blip. If the retry fails too, other events skip the network for 2 s; Stop, SessionStart and SessionEnd
 are always sent. The hook always exits 0, silently.
-
-Test without Claude: `node tools/simulate.js` (or "Add demo agent" in the web UI).
 
 ### Event mapping
 
@@ -104,8 +169,8 @@ Test without Claude: `node tools/simulate.js` (or "Add demo agent" in the web UI
 
 Sessions with no events for `staleMinutes` (default 30) are dropped, so crashed windows don't linger.
 A sub-agent only ends with its own SubagentStop (Claude Code sends the parent's Stop while background
-sub-agents are still running). If that SubagentStop is lost, the LED goes out after 2 minutes without any event
-from that sub-agent. Events for a sub-agent that stopped in the last 30 s are ignored, so a late tool event can't
+sub-agents are still running). If that SubagentStop is lost, the LED goes out after 5 minutes (default) without any event
+from that sub-agent; change it with "Sub-agent timeout (seconds)" in the web UI (10-3600, `subTimeoutSec`). Events for a sub-agent that stopped in the last 30 s are ignored, so a late tool event can't
 bring it back; a SubagentStop for an unknown sub-agent does nothing.
 
 ## HTTP API
@@ -132,11 +197,31 @@ runs, poll again for the list), `POST /api/clear`, `POST /api/reboot`, `POST /ap
 
 No authentication on the HTTP API (OTA uploads do need the OTA password) — keep it on your trusted LAN.
 
+## Limits
+
+Compile-time limits in `src/main.cpp`: up to 300 LEDs (`MAX_LEDS`), 16 tracked sessions (`MAX_SESSIONS`) and
+12 sub-agents per session (`MAX_SUBS`).
+
 ## Layout
 
 ```
-src/main.cpp          firmware (Wi-Fi, captive portal, API, session tracking, rendering)
-src/web_ui.h          embedded config page
-hooks/agent-light.js  Claude Code hook forwarder
-tools/simulate.js     scripted demo
+src/main.cpp                  firmware (Wi-Fi, captive portal, API, session tracking, rendering)
+src/web_ui.h                  embedded config page
+hooks/agent-light.js          Claude Code hook forwarder
+hooks/settings.example.json   hook entries for manual install (edit the path)
+tools/install-hooks.js        installs / uninstalls the hooks for the current user
+tools/simulate.js             scripted demo
+platformio.ini                PlatformIO build + OTA environments
+enclosure/                    3D-printable case: OpenSCAD model, STLs, print and assembly notes
+.vscode/extensions.json       recommended VS Code extension (PlatformIO)
+LICENSE                       MIT
 ```
+
+## Enclosure
+
+`enclosure/` holds a parametric OpenSCAD case (body, lid, white diffuser) for the ESP32 and strip, with
+ready-made STLs. See `enclosure/README.md` for export commands, print settings and assembly order.
+
+## License
+
+[MIT](LICENSE), copyright (c) 2026 hyarionh.
