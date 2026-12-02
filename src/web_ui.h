@@ -64,7 +64,11 @@ td,th{text-align:left;padding:4px 6px;border-bottom:1px solid var(--line)}
 <label>Max brightness: <span id="bv"></span></label><input id="maxBrightness" type="range" min="1" max="255">
 <label>Sub-agent brightness: <span id="sv"></span>%</label><input id="subDim" type="range" min="1" max="100">
 <label><input id="reverse" type="checkbox">Reverse direction</label>
-<label><input id="pulse" type="checkbox">Busy LEDs breathe</label>
+<label>Sub-agent timeout (seconds, 10-3600)</label><input id="subTimeoutSec" type="number" min="10" max="3600">
+<label><input id="breatheBusy" type="checkbox">Busy breathes</label>
+<label><input id="breatheIdle" type="checkbox">Idle breathes</label>
+<label><input id="breatheWaiting" type="checkbox">Waiting breathes (instead of blinking)</label>
+<label><input id="breatheSub" type="checkbox">Sub-agent breathes</label>
 <div class="row4">
 <div><label>Busy</label><input id="colBusy" type="color"></div>
 <div><label>Idle</label><input id="colIdle" type="color"></div>
@@ -85,8 +89,8 @@ td,th{text-align:left;padding:4px 6px;border-bottom:1px solid var(--line)}
 const $=s=>document.querySelector(s);
 const toast=t=>{const m=$('#msg');m.textContent=t;m.style.display='block';setTimeout(()=>m.style.display='none',3500)};
 async function post(p,b){try{const r=await fetch(p,{method:'POST',body:b?JSON.stringify(b):''});return await r.json()}catch(e){return{ok:true,reboot:true}}}
-const F=['ledCount','ledPin','colorOrder','maxBrightness','subDim','staleMinutes','colBusy','colIdle','colWaiting','colSub'];
-const B=['reverse','pulse'];
+const F=['ledCount','ledPin','colorOrder','maxBrightness','subDim','staleMinutes','subTimeoutSec','colBusy','colIdle','colWaiting','colSub'];
+const B=['reverse','breatheBusy','breatheIdle','breatheWaiting','breatheSub'];
 async function load(){
  const c=await (await fetch('/api/config')).json();
  $('#ssid').value=c.ssid;$('#hostname').value=c.hostname;$('#hasPass').textContent=c.hasPass?'(saved)':'';

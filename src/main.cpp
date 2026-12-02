@@ -50,8 +50,11 @@
 #define BUSY_TIMEOUT_MS 600000UL // BUSY with no events for 10 min => IDLE
 // A sub-agent stays registered until its own SubagentStop (a parent's Stop does not end it). Its tool events
 // (agent_id set) refresh it every few seconds, but one tool call (a long build / test run) can take minutes, so
-// an entry is dropped only after 2 min without any event: a lost SubagentStop can't leave purple on forever.
-#define SUB_TIMEOUT_MS 120000UL
+// an entry is dropped only after cfg.subTimeoutSec (default 5 min) without any event: a lost SubagentStop
+// can't leave purple on forever.
+#define SUB_TIMEOUT_DEFAULT_S 300
+#define SUB_TIMEOUT_MIN_S 10
+#define SUB_TIMEOUT_MAX_S 3600
 #define SUB_TOMBSTONES 8         // recently stopped sub-agent ids ...
 #define SUB_TOMBSTONE_MS 30000   // ... whose late / reordered events must not re-register them
 #define FRAME_MS      33
@@ -72,8 +75,12 @@ struct Config {
   uint8_t maxBrightness = 64;      // 0-255, global cap
   uint8_t subDim    = 30;          // sub-agent LED brightness, % of a primary LED
   bool reverse      = false;
-  bool pulse        = true;        // busy LEDs breathe slightly
+  bool breatheBusy    = true;      // per-state "breathe": smooth fade instead of solid / blink
+  bool breatheIdle    = false;
+  bool breatheWaiting = false;     // waiting: breathe (faster, deeper) instead of the on/off blink
+  bool breatheSub     = false;
   uint16_t staleMinutes = 30;      // forget sessions with no events for this long
+  uint16_t subTimeoutSec = SUB_TIMEOUT_DEFAULT_S;   // drop a sub-agent with no event for this long
   uint32_t colBusy    = 0xFF0000;
   uint32_t colIdle    = 0x00FF00;
   uint32_t colWaiting = 0xFFA000;
@@ -192,8 +199,13 @@ void loadConfig() {
   cfg.maxBrightness = prefs.getUChar("bright", cfg.maxBrightness);
   cfg.subDim        = prefs.getUChar("subdim", cfg.subDim);
   cfg.reverse       = prefs.getBool("rev", cfg.reverse);
-  cfg.pulse         = prefs.getBool("pulse", cfg.pulse);
+  // "pulse" was the old single breathe flag (busy only): it seeds busy when the new key is absent
+  cfg.breatheBusy    = prefs.getBool("brBusy", prefs.getBool("pulse", cfg.breatheBusy));
+  cfg.breatheIdle    = prefs.getBool("brIdle", cfg.breatheIdle);
+  cfg.breatheWaiting = prefs.getBool("brWait", cfg.breatheWaiting);
+  cfg.breatheSub     = prefs.getBool("brSub", cfg.breatheSub);
   cfg.staleMinutes  = prefs.getUShort("stale", cfg.staleMinutes);
+  cfg.subTimeoutSec = prefs.getUShort("subTo", cfg.subTimeoutSec);
   cfg.colBusy       = prefs.getUInt("cBusy", cfg.colBusy);
   cfg.colIdle       = prefs.getUInt("cIdle", cfg.colIdle);
   cfg.colWaiting    = prefs.getUInt("cWait", cfg.colWaiting);
@@ -201,6 +213,7 @@ void loadConfig() {
   prefs.end();
   if (cfg.ledCount < 1 || cfg.ledCount > MAX_LEDS) cfg.ledCount = 30;
   if (cfg.colorOrder >= sizeof(ORDERS) / sizeof(ORDERS[0])) cfg.colorOrder = 0;
+  cfg.subTimeoutSec = constrain((int)cfg.subTimeoutSec, SUB_TIMEOUT_MIN_S, SUB_TIMEOUT_MAX_S);
   if (!cfg.otaPass[0]) strlcpy(cfg.otaPass, OTA_DEFAULT_PASS, sizeof(cfg.otaPass));   // never run OTA unprotected
 }
 
@@ -221,8 +234,12 @@ void saveConfig() {
   prefs.putUChar("bright", c.maxBrightness);
   prefs.putUChar("subdim", c.subDim);
   prefs.putBool("rev", c.reverse);
-  prefs.putBool("pulse", c.pulse);
+  prefs.putBool("brBusy", c.breatheBusy);
+  prefs.putBool("brIdle", c.breatheIdle);
+  prefs.putBool("brWait", c.breatheWaiting);
+  prefs.putBool("brSub", c.breatheSub);
   prefs.putUShort("stale", c.staleMinutes);
+  prefs.putUShort("subTo", c.subTimeoutSec);
   prefs.putUInt("cBusy", c.colBusy);
   prefs.putUInt("cIdle", c.colIdle);
   prefs.putUInt("cWait", c.colWaiting);
@@ -448,6 +465,7 @@ void handleEvent(const char* sid, const char* ev, const char* state, const char*
 void purgeStale() {
   uint32_t now = millis();
   uint32_t limit = (uint32_t)cfg.staleMinutes * 60000UL;
+  uint32_t subLimit = (uint32_t)cfg.subTimeoutSec * 1000UL;
   for (auto& s : sessions) {
     if (!s.used) continue;
     uint32_t quiet = now - s.lastSeen;
@@ -457,8 +475,8 @@ void purgeStale() {
       clearSubs(&s, 0);
     }
     for (uint8_t i = 0; i < MAX_SUBS; i++)                  // missed SubagentStop: don't stay purple forever
-      if (s.subs[i][0] && now - s.subSeen[i] > SUB_TIMEOUT_MS) s.subs[i][0] = 0;
-    if (s.anonSubs && now - s.anonSeen > SUB_TIMEOUT_MS) s.anonSubs = 0;
+      if (s.subs[i][0] && now - s.subSeen[i] > subLimit) s.subs[i][0] = 0;
+    if (s.anonSubs && now - s.anonSeen > subLimit) s.anonSubs = 0;
   }
 }
 
@@ -468,6 +486,12 @@ struct SnapEntry {
   AgentState state;
   uint8_t subs;
 };
+
+// Breathing: smooth fade between minPct and 100 % of the colour.
+uint32_t breathe(uint32_t c, uint32_t now, float rate, uint16_t minPct) {
+  float ph = (sinf(now * rate) + 1.0f) * 0.5f;                     // 0..1
+  return scaleColor(c, minPct + (uint16_t)(ph * (100 - minPct)));
+}
 
 void renderFrame() {
   static SnapEntry snap[MAX_SESSIONS];
@@ -507,21 +531,22 @@ void renderFrame() {
     frame[0] = on ? c : 0;
   } else {
     uint32_t sc = scaleColor(cfg.colSub, cfg.subDim);
+    if (cfg.breatheSub) sc = breathe(sc, now, 1.0f / 450.0f, 55);
     for (uint8_t k = 0; k < count; k++) {
       uint32_t c;
       switch (snap[k].state) {
         case ST_BUSY: {
           c = cfg.colBusy;
-          if (cfg.pulse) {
-            float ph = (sinf(now / 450.0f) + 1.0f) * 0.5f;       // 0..1
-            c = scaleColor(c, 55 + (uint16_t)(ph * 45));         // 55..100 %
-          }
+          if (cfg.breatheBusy) c = breathe(c, now, 1.0f / 450.0f, 55);   // 55..100 %
           break;
         }
         case ST_WAITING:
-          c = ((now / 400) % 2) ? cfg.colWaiting : scaleColor(cfg.colWaiting, 15);
+          if (cfg.breatheWaiting) c = breathe(cfg.colWaiting, now, 1.0f / 200.0f, 15);   // faster, deeper than busy
+          else c = ((now / 400) % 2) ? cfg.colWaiting : scaleColor(cfg.colWaiting, 15);
           break;
-        default: c = cfg.colIdle;
+        default:
+          c = cfg.colIdle;
+          if (cfg.breatheIdle) c = breathe(c, now, 1.0f / 450.0f, 55);
       }
       put(c);
       for (uint8_t i = 0; i < snap[k].subs; i++) put(sc);
@@ -885,8 +910,12 @@ void handleConfigGet(Req* r) {
   d["maxBrightness"] = cfg.maxBrightness;
   d["subDim"] = cfg.subDim;
   d["reverse"] = cfg.reverse;
-  d["pulse"] = cfg.pulse;
+  d["breatheBusy"] = cfg.breatheBusy;
+  d["breatheIdle"] = cfg.breatheIdle;
+  d["breatheWaiting"] = cfg.breatheWaiting;
+  d["breatheSub"] = cfg.breatheSub;
   d["staleMinutes"] = cfg.staleMinutes;
+  d["subTimeoutSec"] = cfg.subTimeoutSec;
   d["colBusy"] = colorHex(cfg.colBusy);
   d["colIdle"] = colorHex(cfg.colIdle);
   d["colWaiting"] = colorHex(cfg.colWaiting);
@@ -946,8 +975,14 @@ void handleConfigPost(Req* r) {
   if (d["maxBrightness"].is<int>()) cfg.maxBrightness = constrain((int)d["maxBrightness"], 1, 255);
   if (d["subDim"].is<int>()) cfg.subDim = constrain((int)d["subDim"], 1, 100);
   if (d["reverse"].is<bool>()) cfg.reverse = d["reverse"];
-  if (d["pulse"].is<bool>()) cfg.pulse = d["pulse"];
+  if (d["pulse"].is<bool>()) cfg.breatheBusy = d["pulse"];   // legacy name of breatheBusy
+  if (d["breatheBusy"].is<bool>()) cfg.breatheBusy = d["breatheBusy"];
+  if (d["breatheIdle"].is<bool>()) cfg.breatheIdle = d["breatheIdle"];
+  if (d["breatheWaiting"].is<bool>()) cfg.breatheWaiting = d["breatheWaiting"];
+  if (d["breatheSub"].is<bool>()) cfg.breatheSub = d["breatheSub"];
   if (d["staleMinutes"].is<int>()) cfg.staleMinutes = constrain((int)d["staleMinutes"], 0, 1440);
+  if (d["subTimeoutSec"].is<int>())
+    cfg.subTimeoutSec = constrain((int)d["subTimeoutSec"], SUB_TIMEOUT_MIN_S, SUB_TIMEOUT_MAX_S);
   if (d["colBusy"].is<const char*>()) cfg.colBusy = parseColor(d["colBusy"], cfg.colBusy);
   if (d["colIdle"].is<const char*>()) cfg.colIdle = parseColor(d["colIdle"], cfg.colIdle);
   if (d["colWaiting"].is<const char*>()) cfg.colWaiting = parseColor(d["colWaiting"], cfg.colWaiting);
