@@ -89,7 +89,7 @@ Check with `node --version`.
 ### 2. Clone and run the installer
 
 ```
-git clone <this repo's URL> esp32-agent-traffic-light
+git clone https://github.com/hyarionh/esp32-agent-traffic-light.git esp32-agent-traffic-light
 cd esp32-agent-traffic-light
 node tools/install-hooks.js 192.168.x.x
 ```
